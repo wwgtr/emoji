@@ -142,7 +142,7 @@ class UserService : IUserService.Stub {
         }
     }
 
-    private fun waitFor(process: Process, timeoutMs: Long): Boolean {
+    private fun waitFor(process: java.lang.Process, timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             try {
