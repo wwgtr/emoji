@@ -39,10 +39,10 @@ data class ShizukuState(
 object ShizukuManager {
 
     private const val PERMISSION_REQUEST_CODE = 4210
-    private const val MAX_BIND_ATTEMPTS = 3
+    private const val MAX_BIND_ATTEMPTS = 2
     // First spawn of a Shizuku user service on a budget device can be slow (dex
     // verification/JIT), so give it a generous window before declaring failure.
-    private const val BIND_TIMEOUT_MS = 20_000L
+    private const val BIND_TIMEOUT_MS = 13_000L
 
     private val _state = MutableStateFlow(ShizukuState())
     val state: StateFlow<ShizukuState> = _state.asStateFlow()
@@ -58,7 +58,7 @@ object ShizukuManager {
         Shizuku.UserServiceArgs(
             ComponentName(appContext!!.packageName, UserService::class.java.name)
         )
-            .daemon(true)
+            .daemon(false)
             .processNameSuffix("emoji")
             .debuggable(BuildConfig.DEBUG)
             .version(BuildConfig.VERSION_CODE)
@@ -228,20 +228,20 @@ object ShizukuManager {
         val v = runCatching { Shizuku.getVersion() }.getOrDefault(-1)
         val uid = runCatching { Shizuku.getUid() }.getOrDefault(-1)
         OperationLog.add(LogLevel.ERROR, "user service failed to start",
-            "Shizuku is alive (version=$v, serverUid=$uid) but the privileged worker process " +
-            "never completed its handshake after $MAX_BIND_ATTEMPTS tries.\n" +
-            "On Android 12+ (incl. HiOS/XOS) this is almost always the system 'phantom process " +
-            "killer' killing the worker the instant it spawns.\n" +
-            "One-time fix over ADB from a PC (survives until reboot):\n" +
-            "  adb shell \"/system/bin/device_config put activity_manager " +
-            "max_phantom_processes 2147483647\"\n" +
-            "  adb shell settings put global settings_enable_monitor_phantom_procs false\n" +
-            "If Shizuku runs as ROOT, these can also be run from a root shell. After that, press Reset " +
-            "then Connect. If it still fails, send 'adb logcat | grep -iE \"shizuku|phantom|emoji\"' " +
-            "captured right after Connect.")
+            "Shizuku is alive (version=$v, serverUid=$uid, ADB/shell mode) but the privileged " +
+            "worker never completed its handshake after $MAX_BIND_ATTEMPTS tries.\n" +
+            "The Shizuku binder works, but the shell can't SPAWN the worker process. On " +
+            "Transsion/Tecno (HiOS/XOS) this is a RESTRICTED-ADB limitation. Try, with NO PC:\n" +
+            "1) Developer options: turn ON 'USB debugging (Security settings)' (needs a signed-in " +
+            "account on Transsion) — this grants the full ADB permission Shizuku needs to start " +
+            "workers. Also turn OFF any 'Permission monitoring'.\n" +
+            "2) Battery: set Shizuku AND this app to 'No restrictions' / allow background + autostart " +
+            "(HiOS kills new child processes otherwise).\n" +
+            "3) Reboot, restart Shizuku, reopen this app, press Connect, wait ~30s.\n" +
+            "4) If your phone is rooted, start Shizuku as ROOT — root workers always start.")
         _state.value = _state.value.copy(
             serviceBound = false,
-            message = "Worker won't start — likely the OEM phantom-process killer. See the Log tab."
+            message = "Worker won't spawn — restricted ADB on HiOS. See the Log tab for the fix."
         )
     }
 
