@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import rikka.shizuku.Shizuku
 
 data class ShizukuState(
@@ -28,23 +29,27 @@ data class ShizukuState(
 )
 
 /**
- * Wraps all Shizuku plumbing: detecting the service, requesting the permission,
- * binding our [UserService], and exposing a single suspend [exec] the rest of
- * the app uses. Every command run through here is pushed into [OperationLog].
+ * Wraps all Shizuku plumbing. Binding the privileged [UserService] is the fragile
+ * part on OEM ROMs (Tecno/HiOS), so binding here is strictly single-flight:
+ *  - every bind request is posted to ONE main-thread coroutine (no cross-thread race),
+ *  - an AtomicBoolean guarantees only one attempt is ever in flight,
+ *  - a watchdog retries a bounded number of times with spacing instead of hammering,
+ *  - only [connect]/[reset] (user actions) reset the attempt counter.
  */
 object ShizukuManager {
 
     private const val PERMISSION_REQUEST_CODE = 4210
+    private const val MAX_BIND_ATTEMPTS = 3
+    private const val BIND_TIMEOUT_MS = 9_000L
 
     private val _state = MutableStateFlow(ShizukuState())
     val state: StateFlow<ShizukuState> = _state.asStateFlow()
 
     @Volatile private var userService: IUserService? = null
-    @Volatile private var binding = false
-    private var bindAttempts = 0
-    private const val MAX_BIND_ATTEMPTS = 3
+    private val inFlight = AtomicBoolean(false)
+    @Volatile private var bindAttempts = 0
     private var watchdog: Job? = null
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var appContext: Context? = null
 
     private val userServiceArgs by lazy {
@@ -59,34 +64,30 @@ object ShizukuManager {
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            binding = false
             watchdog?.cancel()
+            inFlight.set(false)
             if (binder != null && binder.pingBinder()) {
                 val svc = IUserService.Stub.asInterface(binder)
                 userService = svc
                 bindAttempts = 0
                 val who = runCatching { svc.whoami() }.getOrDefault("unknown")
                 _state.value = _state.value.copy(
-                    serviceBound = true,
-                    privilege = who,
-                    message = "Service bound as $who"
+                    serviceBound = true, privilege = who, message = "Service bound as $who"
                 )
                 OperationLog.add(LogLevel.INFO, "user service connected", "running as $who")
             } else {
-                _state.value = _state.value.copy(
-                    serviceBound = false,
-                    message = "Service binder invalid"
-                )
-                OperationLog.add(LogLevel.ERROR, "user service binder invalid",
-                    "binder came back dead; the service process likely crashed on start")
+                _state.value = _state.value.copy(serviceBound = false, message = "Service binder dead")
+                OperationLog.add(LogLevel.ERROR, "user service binder dead",
+                    "service process came up then died immediately (OEM process killer?)")
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             userService = null
-            binding = false
+            inFlight.set(false)
             _state.value = _state.value.copy(serviceBound = false, message = "Service disconnected")
-            OperationLog.add(LogLevel.WARN, "user service disconnected", "")
+            OperationLog.add(LogLevel.WARN, "user service disconnected",
+                "the privileged process was torn down")
         }
     }
 
@@ -96,6 +97,7 @@ object ShizukuManager {
     }
     private val binderDead = Shizuku.OnBinderDeadListener {
         userService = null
+        inFlight.set(false)
         _state.value = _state.value.copy(running = false, serviceBound = false, message = "Shizuku stopped")
         OperationLog.add(LogLevel.WARN, "Shizuku binder dead", "")
     }
@@ -106,10 +108,9 @@ object ShizukuManager {
                 _state.value = _state.value.copy(permissionGranted = granted)
                 OperationLog.add(
                     if (granted) LogLevel.INFO else LogLevel.WARN,
-                    "permission result",
-                    if (granted) "granted" else "denied by user"
+                    "permission result", if (granted) "granted" else "denied by user"
                 )
-                if (granted) bindService()
+                if (granted) startBind()
             }
         }
 
@@ -127,6 +128,7 @@ object ShizukuManager {
         runCatching { Shizuku.removeRequestPermissionResultListener(permissionListener) }
     }
 
+    /** State-only refresh. Never binds — binding is triggered by [connect] / permission grant. */
     fun refresh() {
         val running = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         val granted = running && !Shizuku.isPreV11() &&
@@ -136,97 +138,109 @@ object ShizukuManager {
             running = running,
             permissionGranted = granted,
             message = when {
-                !running -> "Shizuku service is not running. Start it (ADB / wireless debugging / root), then press Refresh."
-                !granted -> "Shizuku running. Grant the permission to continue."
-                else -> _state.value.message
+                !running -> "Shizuku is not running. Start it (ADB / wireless debugging / root), then Connect."
+                !granted -> "Shizuku running. Press Connect and grant the permission."
+                userService != null -> _state.value.message
+                else -> "Permission granted. Press Connect to bind the worker."
             }
         )
-        if (running && granted && userService == null) bindService()
     }
 
-    fun requestPermission() {
-        if (!runCatching { Shizuku.pingBinder() }.getOrDefault(false)) {
-            OperationLog.add(LogLevel.ERROR, "cannot request permission", "Shizuku not running")
-            return
+    /** The one user entry point. Resets counters and kicks off a clean bind. */
+    fun connect() {
+        bindAttempts = 0
+        val running = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (!running) {
+            OperationLog.add(LogLevel.ERROR, "cannot connect", "Shizuku service is not running")
+            refresh(); return
         }
         if (Shizuku.isPreV11()) {
-            OperationLog.add(LogLevel.ERROR, "unsupported Shizuku", "pre-v11 Shizuku is not supported")
+            OperationLog.add(LogLevel.ERROR, "unsupported Shizuku", "pre-v11 is not supported")
             return
         }
         if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
             _state.value = _state.value.copy(permissionGranted = true)
-            bindService()
-            return
+            startBind()
+        } else {
+            OperationLog.add(LogLevel.INFO, "requesting Shizuku permission", "")
+            Shizuku.requestPermission(PERMISSION_REQUEST_CODE)
         }
-        if (Shizuku.shouldShowRequestPermissionRationale()) {
-            OperationLog.add(LogLevel.WARN, "permission rationale", "user previously denied; asking again")
-        }
-        OperationLog.add(LogLevel.INFO, "requesting Shizuku permission", "")
-        Shizuku.requestPermission(PERMISSION_REQUEST_CODE)
     }
 
-    /** Single-flight bind. Only one attempt is ever in flight, with a watchdog that
-     *  retries a bounded number of times instead of hammering bindUserService. */
-    private fun bindService() {
-        if (appContext == null) return
-        if (userService != null) return
-        if (binding) return               // one attempt in flight — don't pile up
-        if (bindAttempts >= MAX_BIND_ATTEMPTS) return
-
-        binding = true
-        bindAttempts++
-        runCatching {
-            OperationLog.add(LogLevel.INFO, "binding user service",
-                "attempt $bindAttempts/$MAX_BIND_ATTEMPTS")
-            Shizuku.bindUserService(userServiceArgs, connection)
-        }.onFailure {
-            binding = false
-            OperationLog.add(LogLevel.ERROR, "bindUserService threw", it.message ?: it.toString())
+    /** Hard reset of bind state (Reset button). */
+    fun reset() {
+        scope.launch {
+            watchdog?.cancel()
+            runCatching { Shizuku.unbindUserService(userServiceArgs, connection, true) }
+            userService = null
+            inFlight.set(false)
+            bindAttempts = 0
+            OperationLog.add(LogLevel.INFO, "reset", "cleared bind state; press Connect again")
+            refresh()
         }
+    }
 
-        // Watchdog: if no connection within 10s, drop the stuck attempt and retry once.
+    /** Post a single bind request onto the main thread; the guard makes it idempotent. */
+    private fun startBind() {
+        scope.launch { doBind() }
+    }
+
+    private suspend fun doBind() {
+        if (userService != null) return
+        if (appContext == null) return
+        if (!inFlight.compareAndSet(false, true)) return   // another attempt already running
+        if (bindAttempts >= MAX_BIND_ATTEMPTS) { inFlight.set(false); reportGaveUp(); return }
+
+        bindAttempts++
+        OperationLog.add(LogLevel.INFO, "binding user service", "attempt $bindAttempts/$MAX_BIND_ATTEMPTS")
+        val launched = runCatching {
+            Shizuku.bindUserService(userServiceArgs, connection); true
+        }.getOrElse {
+            OperationLog.add(LogLevel.ERROR, "bindUserService threw", it.message ?: it.toString())
+            false
+        }
+        if (!launched) { inFlight.set(false); return }
+
         watchdog?.cancel()
         watchdog = scope.launch {
-            delay(10_000)
+            delay(BIND_TIMEOUT_MS)
             if (userService == null) {
-                binding = false
+                inFlight.set(false)
+                runCatching { Shizuku.unbindUserService(userServiceArgs, connection, true) }
                 if (bindAttempts < MAX_BIND_ATTEMPTS) {
                     OperationLog.add(LogLevel.WARN, "bind timed out",
-                        "no connection after 10s; retrying")
-                    runCatching { Shizuku.unbindUserService(userServiceArgs, connection, true) }
-                    bindService()
+                        "no handshake in ${BIND_TIMEOUT_MS / 1000}s; retrying")
+                    doBind()
                 } else {
-                    OperationLog.add(LogLevel.ERROR, "user service failed to start",
-                        "Tried $MAX_BIND_ATTEMPTS times with no connection. The privileged " +
-                        "service process is not coming up. If Shizuku is running as shell, press " +
-                        "'Reset' and try again; some HiOS builds kill it. Capture 'logcat | grep -i " +
-                        "shizuku' right after pressing Connect and send it so we can see the crash.")
+                    reportGaveUp()
                 }
             }
         }
     }
 
-    /** User-triggered connect: resets the attempt counter and starts fresh. */
-    fun connect() {
-        bindAttempts = 0
-        binding = false
-        requestPermission()
-    }
-
-    /** Force a clean rebind (for a Reset button). */
-    fun reset() {
-        watchdog?.cancel()
-        runCatching { Shizuku.unbindUserService(userServiceArgs, connection, true) }
-        userService = null
-        binding = false
-        bindAttempts = 0
-        OperationLog.add(LogLevel.INFO, "reset", "cleared bind state")
-        refresh()
+    private fun reportGaveUp() {
+        val v = runCatching { Shizuku.getVersion() }.getOrDefault(-1)
+        val uid = runCatching { Shizuku.getUid() }.getOrDefault(-1)
+        OperationLog.add(LogLevel.ERROR, "user service failed to start",
+            "Shizuku is alive (version=$v, serverUid=$uid) but the privileged worker process " +
+            "never completed its handshake after $MAX_BIND_ATTEMPTS tries.\n" +
+            "On Android 12+ (incl. HiOS/XOS) this is almost always the system 'phantom process " +
+            "killer' killing the worker the instant it spawns.\n" +
+            "One-time fix over ADB from a PC (survives until reboot):\n" +
+            "  adb shell \"/system/bin/device_config put activity_manager " +
+            "max_phantom_processes 2147483647\"\n" +
+            "  adb shell settings put global settings_enable_monitor_phantom_procs false\n" +
+            "If Shizuku runs as ROOT, these can also be run from a root shell. After that, press Reset " +
+            "then Connect. If it still fails, send 'adb logcat | grep -iE \"shizuku|phantom|emoji\"' " +
+            "captured right after Connect.")
+        _state.value = _state.value.copy(
+            serviceBound = false,
+            message = "Worker won't start — likely the OEM phantom-process killer. See the Log tab."
+        )
     }
 
     fun isReady(): Boolean = userService != null
 
-    /** Run one shell command with elevated privileges and log it. */
     suspend fun exec(command: String, timeoutMs: Int = 20000, note: String = ""): CommandResult =
         withContext(Dispatchers.IO) {
             val svc = userService
@@ -242,7 +256,6 @@ object ShizukuManager {
             r
         }
 
-    /** Push a local file into a privileged-readable path via fd (no size limit). */
     suspend fun pushFile(localPath: String, dstPath: String, chmodMode: Int = 420): Long =
         withContext(Dispatchers.IO) {
             val svc = userService ?: run {
