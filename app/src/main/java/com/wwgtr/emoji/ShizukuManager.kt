@@ -6,10 +6,15 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
@@ -35,13 +40,18 @@ object ShizukuManager {
     val state: StateFlow<ShizukuState> = _state.asStateFlow()
 
     @Volatile private var userService: IUserService? = null
+    @Volatile private var binding = false
+    private var bindAttempts = 0
+    private const val MAX_BIND_ATTEMPTS = 3
+    private var watchdog: Job? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var appContext: Context? = null
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(
             ComponentName(appContext!!.packageName, UserService::class.java.name)
         )
-            .daemon(false)
+            .daemon(true)
             .processNameSuffix("emoji")
             .debuggable(BuildConfig.DEBUG)
             .version(BuildConfig.VERSION_CODE)
@@ -49,9 +59,12 @@ object ShizukuManager {
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            binding = false
+            watchdog?.cancel()
             if (binder != null && binder.pingBinder()) {
                 val svc = IUserService.Stub.asInterface(binder)
                 userService = svc
+                bindAttempts = 0
                 val who = runCatching { svc.whoami() }.getOrDefault("unknown")
                 _state.value = _state.value.copy(
                     serviceBound = true,
@@ -64,12 +77,14 @@ object ShizukuManager {
                     serviceBound = false,
                     message = "Service binder invalid"
                 )
-                OperationLog.add(LogLevel.ERROR, "user service binder invalid", "")
+                OperationLog.add(LogLevel.ERROR, "user service binder invalid",
+                    "binder came back dead; the service process likely crashed on start")
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             userService = null
+            binding = false
             _state.value = _state.value.copy(serviceBound = false, message = "Service disconnected")
             OperationLog.add(LogLevel.WARN, "user service disconnected", "")
         }
@@ -78,7 +93,6 @@ object ShizukuManager {
     private val binderReceived = Shizuku.OnBinderReceivedListener {
         OperationLog.add(LogLevel.INFO, "Shizuku binder received", "")
         refresh()
-        if (_state.value.permissionGranted) bindService()
     }
     private val binderDead = Shizuku.OnBinderDeadListener {
         userService = null
@@ -151,15 +165,63 @@ object ShizukuManager {
         Shizuku.requestPermission(PERMISSION_REQUEST_CODE)
     }
 
+    /** Single-flight bind. Only one attempt is ever in flight, with a watchdog that
+     *  retries a bounded number of times instead of hammering bindUserService. */
     private fun bindService() {
         if (appContext == null) return
         if (userService != null) return
+        if (binding) return               // one attempt in flight — don't pile up
+        if (bindAttempts >= MAX_BIND_ATTEMPTS) return
+
+        binding = true
+        bindAttempts++
         runCatching {
-            OperationLog.add(LogLevel.INFO, "binding user service", "")
+            OperationLog.add(LogLevel.INFO, "binding user service",
+                "attempt $bindAttempts/$MAX_BIND_ATTEMPTS")
             Shizuku.bindUserService(userServiceArgs, connection)
         }.onFailure {
-            OperationLog.add(LogLevel.ERROR, "bindUserService failed", it.message ?: it.toString())
+            binding = false
+            OperationLog.add(LogLevel.ERROR, "bindUserService threw", it.message ?: it.toString())
         }
+
+        // Watchdog: if no connection within 10s, drop the stuck attempt and retry once.
+        watchdog?.cancel()
+        watchdog = scope.launch {
+            delay(10_000)
+            if (userService == null) {
+                binding = false
+                if (bindAttempts < MAX_BIND_ATTEMPTS) {
+                    OperationLog.add(LogLevel.WARN, "bind timed out",
+                        "no connection after 10s; retrying")
+                    runCatching { Shizuku.unbindUserService(userServiceArgs, connection, true) }
+                    bindService()
+                } else {
+                    OperationLog.add(LogLevel.ERROR, "user service failed to start",
+                        "Tried $MAX_BIND_ATTEMPTS times with no connection. The privileged " +
+                        "service process is not coming up. If Shizuku is running as shell, press " +
+                        "'Reset' and try again; some HiOS builds kill it. Capture 'logcat | grep -i " +
+                        "shizuku' right after pressing Connect and send it so we can see the crash.")
+                }
+            }
+        }
+    }
+
+    /** User-triggered connect: resets the attempt counter and starts fresh. */
+    fun connect() {
+        bindAttempts = 0
+        binding = false
+        requestPermission()
+    }
+
+    /** Force a clean rebind (for a Reset button). */
+    fun reset() {
+        watchdog?.cancel()
+        runCatching { Shizuku.unbindUserService(userServiceArgs, connection, true) }
+        userService = null
+        binding = false
+        bindAttempts = 0
+        OperationLog.add(LogLevel.INFO, "reset", "cleared bind state")
+        refresh()
     }
 
     fun isReady(): Boolean = userService != null

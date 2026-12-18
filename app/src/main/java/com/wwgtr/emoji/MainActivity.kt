@@ -126,10 +126,11 @@ private fun ControlScreen(vm: MainViewModel, s: ShizukuState, ui: UiState) {
             InfoLine(s.message)
             Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(onClick = { vm.requestPermission() }, enabled = s.running) {
+                Button(onClick = { vm.connect() }, enabled = s.running) {
                     Text("Connect")
                 }
                 OutlinedButton(onClick = { vm.refreshShizuku() }) { Text("Refresh") }
+                OutlinedButton(onClick = { vm.resetShizuku() }) { Text("Reset") }
             }
             if (!s.running) {
                 InfoLine(

@@ -29,7 +29,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
     fun refreshShizuku() = ShizukuManager.refresh()
-    fun requestPermission() = ShizukuManager.requestPermission()
+    fun connect() = ShizukuManager.connect()
+    fun resetShizuku() = ShizukuManager.reset()
 
     /** Copy the user-picked .ttf into our private storage so we can stream it via fd. */
     fun onFontPicked(uri: Uri) {
