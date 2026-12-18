@@ -40,7 +40,9 @@ object ShizukuManager {
 
     private const val PERMISSION_REQUEST_CODE = 4210
     private const val MAX_BIND_ATTEMPTS = 3
-    private const val BIND_TIMEOUT_MS = 9_000L
+    // First spawn of a Shizuku user service on a budget device can be slow (dex
+    // verification/JIT), so give it a generous window before declaring failure.
+    private const val BIND_TIMEOUT_MS = 20_000L
 
     private val _state = MutableStateFlow(ShizukuState())
     val state: StateFlow<ShizukuState> = _state.asStateFlow()
@@ -158,6 +160,10 @@ object ShizukuManager {
             OperationLog.add(LogLevel.ERROR, "unsupported Shizuku", "pre-v11 is not supported")
             return
         }
+        val v = runCatching { Shizuku.getVersion() }.getOrDefault(-1)
+        val uid = runCatching { Shizuku.getUid() }.getOrDefault(-1)
+        val mode = when (uid) { 0 -> "ROOT"; 2000 -> "ADB/shell"; else -> "uid $uid" }
+        OperationLog.add(LogLevel.INFO, "Shizuku mode", "version=$v, serverUid=$uid ($mode)")
         if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
             _state.value = _state.value.copy(permissionGranted = true)
             startBind()
