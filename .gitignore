@@ -1,0 +1,14 @@
+.gradle/
+build/
+app/build/
+*.iml
+.idea/
+local.properties
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+
+# NOTE: keystore.jks is intentionally committed so every build is signed with the
+# same key and updates install on top of each other without uninstalling.
+# gradle/wrapper/gradle-wrapper.jar is also intentionally committed.
